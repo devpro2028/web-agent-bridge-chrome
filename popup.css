@@ -26,3 +26,11 @@ button.primary { background: var(--accent); color: var(--accent-fg); border-colo
 .muted { color: var(--muted); font-size: 12px; }
 .hint { margin: 8px 0 0; color: var(--muted); font-size: 11.5px; }
 footer { padding: 8px 14px 12px; min-height: 18px; }
+select {
+  flex: 1;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(127,127,127,.4);
+  background: transparent;
+  color: inherit;
+}

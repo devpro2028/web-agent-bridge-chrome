@@ -3,6 +3,9 @@ self.WAB_DEFAULTS = {
   port: 3765,
   token: '',
 
+  // Workspace routing
+  workspace: '',          // selected workspace name (empty = whatever the editor suggests)
+
   // Behaviour
   enabled: true,          // master switch for tool execution in chat tabs
   autoRun: true,          // run @@webagent tool blocks as soon as the reply is finished

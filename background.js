@@ -10,11 +10,13 @@ let ws = null;
 let state = 'disconnected'; // disconnected | connecting | connected | no-token
 let lastError = '';
 let welcome = null;
+let workspaces = [];        // workspace names reported by the editor
+let activeWorkspace = '';   // workspace the user selected
 let pingTimer = null;
 let seq = 0;
 let activeTabId = null;
-const pending = new Map(); // id -> {resolve, timer}
-const tabs = new Set(); // tab ids with a live content script
+const pending = new Map();
+const tabs = new Set();
 
 async function getCfg() {
   return chrome.storage.local.get(D);
@@ -52,10 +54,10 @@ async function connect() {
     if (ws !== sock) return;
     state = 'connected';
     lastError = '';
-    reconnectDelay = 500; // reset backoff after a successful connection
+    reconnectDelay = 500;
     wsSend({ type: 'hello', client: 'chrome', version: VERSION });
+    if (activeWorkspace) wsSend({ type: 'set_workspace', workspace: activeWorkspace });
     clearInterval(pingTimer);
-    // Regular traffic also keeps the MV3 service worker alive (Chrome 116+).
     pingTimer = setInterval(() => wsSend({ type: 'ping' }), 20000);
     broadcastStatus();
   };
@@ -82,16 +84,13 @@ async function connect() {
   };
 }
 
-// Exponential backoff (0.5s → 1s → 2s → ... capped at 30s) so we reconnect
-// quickly once the editor comes up, without spamming the console with
-// ERR_CONNECTION_REFUSED while it is down.
 let reconnectTimer = null;
 let reconnectDelay = 500;
 function scheduleReconnect() {
   if (reconnectTimer) return;
   const c = getCfgCached();
-  if (!c || !c.token) return;        // no token cached yet: nothing to do until the user pairs
-  if (tabs.size === 0) return;       // no chat tab open: don't probe the port in the background
+  if (!c || !c.token) return;
+  if (tabs.size === 0) return;
   reconnectTimer = setTimeout(async () => {
     reconnectTimer = null;
     try {
@@ -101,7 +100,6 @@ function scheduleReconnect() {
   }, reconnectDelay);
 }
 function getCfgCached() {
-  // cheap synchronous view of the last known config; connect() re-reads it anyway
   return lastCfg;
 }
 let lastCfg = null;
@@ -159,7 +157,28 @@ async function onEditorMessage(msg) {
   switch (msg.type) {
     case 'welcome':
       welcome = msg;
-      chrome.storage.local.set({ lastWorkspace: msg.workspace, protocolPrompt: msg.protocolPrompt });
+      workspaces = Array.isArray(msg.workspaces) ? msg.workspaces : (msg.workspace ? [msg.workspace] : []);
+      if (!activeWorkspace && msg.workspace) activeWorkspace = msg.workspace;
+      chrome.storage.local.set({
+        lastWorkspace: activeWorkspace || msg.workspace,
+        protocolPrompt: msg.protocolPrompt
+      });
+      broadcastStatus();
+      break;
+    case 'workspaces':
+      workspaces = Array.isArray(msg.workspaces) ? msg.workspaces : workspaces;
+      if (activeWorkspace && !workspaces.includes(activeWorkspace)) {
+        activeWorkspace = workspaces[0] || '';
+        chrome.storage.local.set({ workspace: activeWorkspace });
+      }
+      broadcastStatus();
+      break;
+    case 'workspace_changed':
+      workspaces = Array.isArray(msg.workspaces) ? msg.workspaces : workspaces;
+      if (msg.workspace) {
+        activeWorkspace = msg.workspace;
+        chrome.storage.local.set({ workspace: activeWorkspace });
+      }
       broadcastStatus();
       break;
     case 'prompt':
@@ -224,7 +243,8 @@ function statusPayload() {
     type: 'status',
     state,
     lastError,
-    workspace: welcome ? welcome.workspace : null,
+    workspace: activeWorkspace || (welcome ? welcome.workspace : null),
+    workspaces,
     activeTabId
   };
 }
@@ -253,7 +273,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'tool': {
         const c = await getCfg();
         if (!(await waitConnected())) return { ok: false, output: lastError || 'Not connected to the editor.' };
-        return request({ type: 'tool', tool: msg.tool, args: msg.args, content: msg.content, site: msg.site }, Number(c.toolTimeoutMs) || D.toolTimeoutMs);
+        return request({ type: 'tool', tool: msg.tool, args: msg.args, content: msg.content, site: msg.site, workspace: activeWorkspace || c.workspace }, Number(c.toolTimeoutMs) || D.toolTimeoutMs);
       }
       case 'get_prompt': {
         if (await waitConnected(3000)) {
@@ -273,6 +293,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'disconnect':
         disconnect();
         return statusPayload();
+      case 'set_workspace': {
+        activeWorkspace = String(msg.workspace || '');
+        await chrome.storage.local.set({ workspace: activeWorkspace });
+        if (state === 'connected') wsSend({ type: 'set_workspace', workspace: activeWorkspace });
+        broadcastStatus();
+        return statusPayload();
+      }
       case 'set_active':
         activeTabId = msg.tabId;
         tabs.add(msg.tabId);
@@ -292,15 +319,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.tabs.onRemoved.addListener((id) => {
   tabs.delete(id);
   if (activeTabId === id) activeTabId = null;
-  if (tabs.size === 0) disconnect(); // stop background reconnect attempts when no chat tabs remain
+  if (tabs.size === 0) disconnect();
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes.port || changes.token) {
     disconnect();
-    // Only reconnect immediately if a chat tab is open; otherwise stay lazy.
     if (tabs.size > 0) connect();
+  }
+  if (changes.workspace) {
+    activeWorkspace = changes.workspace.newValue || '';
   }
 });
 
@@ -308,8 +337,6 @@ function ensureAlarm() {
   chrome.alarms.create('wab-keepalive', { periodInMinutes: 0.5 });
 }
 chrome.alarms.onAlarm.addListener((a) => {
-  // Only attempt to reconnect in the background if we have an active chat tab.
-  // If the user isn't using the bridge, we shouldn't spam the VS Code port.
   if (a.name === 'wab-keepalive' && state !== 'connected' && tabs.size > 0) {
     lastError = '';
     connect();
@@ -319,13 +346,8 @@ chrome.runtime.onInstalled.addListener(() => { ensureAlarm(); });
 chrome.runtime.onStartup.addListener(() => { ensureAlarm(); });
 ensureAlarm();
 
-// LAZY CONNECTION: Do not call connect() immediately on worker startup.
-// Calling connect() blindly causes Chrome to log ERR_CONNECTION_REFUSED in the
-// extensions page if VS Code is closed. We only connect when:
-// 1. A tab registers (calls 'register').
-// 2. The user clicks Connect in the popup.
-// 3. The keepalive alarm fires and we already have a token AND at least one active tab.
-chrome.storage.local.get(['token']).then((c) => {
+chrome.storage.local.get(['token', 'workspace']).then((c) => {
+  if (c.workspace) activeWorkspace = c.workspace;
   if (c.token && tabs.size > 0) {
     connect();
   }

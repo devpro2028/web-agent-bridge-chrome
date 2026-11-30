@@ -14,6 +14,23 @@ function say(text) {
   $('msg').textContent = text || '';
 }
 
+function fillWorkspaces(s) {
+  const sel = $('workspace');
+  const list = (s && Array.isArray(s.workspaces) && s.workspaces.length) ? s.workspaces : (s && s.workspace ? [s.workspace] : []);
+  const current = (s && s.workspace) || '';
+  const wanted = list.slice();
+  if (current && !wanted.includes(current)) wanted.unshift(current);
+  if (!wanted.length) {
+    sel.innerHTML = '<option value="">(no workspace yet)</option>';
+    sel.disabled = true;
+    return;
+  }
+  sel.disabled = false;
+  const keep = sel.value;
+  sel.innerHTML = wanted.map((w) => `<option value="${w.replace(/"/g, '&quot;')}">${w}</option>`).join('');
+  sel.value = current || keep || wanted[0];
+}
+
 function showStatus(s) {
   if (!s) return;
   const dot = $('dot');
@@ -22,6 +39,7 @@ function showStatus(s) {
     s.state === 'connected' ? `Connected${s.workspace ? ' · ' + s.workspace : ''}`
       : s.state === 'connecting' ? 'Connecting…'
         : s.lastError || 'Not connected';
+  fillWorkspaces(s);
   if (tab) {
     const active = s.activeTabId === tab.id;
     $('tabinfo').textContent = `${new URL(tab.url || 'about:blank').hostname || 'this tab'}${active ? ' — agent tab ✓' : ''}`;
@@ -60,6 +78,12 @@ $('connect').onclick = async () => {
 };
 
 $('disconnect').onclick = async () => showStatus(await chrome.runtime.sendMessage({ type: 'disconnect' }));
+
+$('workspace').onchange = async () => {
+  const s = await chrome.runtime.sendMessage({ type: 'set_workspace', workspace: $('workspace').value });
+  showStatus(s);
+  say(`Routing to ${s.workspace || 'default'} workspace.`);
+};
 
 NUMBERS.forEach((k) => $(k).addEventListener('change', saveTiming));
 CHECKS.forEach((k) => $(k).addEventListener('change', () => chrome.storage.local.set({ [k]: $(k).checked })));
