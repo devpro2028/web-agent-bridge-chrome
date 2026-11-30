@@ -12,7 +12,15 @@
       <div id="status" class="muted">Checking…</div>
     </div>
   </header>
-
+<section>
+    <h2>Workspace</h2>
+    <div class="row">
+      <label for="workspace">Target</label>
+      <select id="workspace"></select>
+    </div>
+    <p class="hint">When several editor windows are open they share one port. Pick which workspace the AI should read and edit.</p>
+  </section>
+  
   <section>
     <h2>Connection</h2>
     <div class="row">
@@ -42,15 +50,7 @@
       <button id="promptSend">Insert &amp; send</button>
     </div>
   </section>
-  <section>
-    <h2>Workspace</h2>
-    <div class="row">
-      <label for="workspace">Target</label>
-      <select id="workspace"></select>
-    </div>
-    <p class="hint">When several editor windows are open they share one port. Pick which workspace the AI should read and edit.</p>
-  </section>
-  
+
   <section>
     <h2>Behaviour</h2>
     <label class="check"><input type="checkbox" id="enabled"> Bridge enabled on chat pages</label>
