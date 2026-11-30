@@ -544,15 +544,18 @@
     const root = h.attachShadow({ mode: 'closed' });
     root.innerHTML = `
       <style>
-        .p{font:12px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#e8eaed;background:rgba(32,33,36,.92);
-           border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:5px 8px;display:flex;align-items:center;gap:6px;
-           box-shadow:0 2px 10px rgba(0,0,0,.3);max-width:340px;user-select:none}
-        .d{width:8px;height:8px;border-radius:50%;background:#9aa0a6;flex:none}
-        .d.on{background:#34a853}.d.off{background:#ea4335}
-        .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:200px;cursor:default}
-        button{all:unset;cursor:pointer;padding:2px 7px;border-radius:10px;background:rgba(255,255,255,.1);font-size:11px}
-        button:hover{background:rgba(255,255,255,.2)} .hide{display:none}
-        .x{background:none;opacity:.6;padding:0 3px}
+        .p{font:13px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#e8eaed;background:rgba(32,33,36,.85);
+           -webkit-backdrop-filter:blur(12px) saturate(180%);backdrop-filter:blur(12px) saturate(180%);
+           border:1px solid rgba(255,255,255,.15);border-radius:20px;padding:8px 12px;display:flex;align-items:center;gap:10px;
+           box-shadow:0 4px 20px rgba(0,0,0,.4);max-width:360px;user-select:none;transition:all .2s ease}
+        .d{width:9px;height:9px;border-radius:50%;background:#9aa0a6;flex:none;box-shadow:0 0 0 2px rgba(255,255,255,.1)}
+        .d.on{background:#81c995;box-shadow:0 0 0 2px rgba(129,201,149,.3)}
+        .d.off{background:#f28b82;box-shadow:0 0 0 2px rgba(242,139,130,.3)}
+        .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px;cursor:default;font-weight:500}
+        button{all:unset;cursor:pointer;padding:4px 10px;border-radius:12px;background:rgba(255,255,255,.12);font-size:12px;font-weight:500;transition:background .15s ease}
+        button:hover{background:rgba(255,255,255,.22)} .hide{display:none}
+        .x{background:none;opacity:.6;padding:0 6px;font-size:14px}
+        .x:hover{opacity:1;background:rgba(255,255,255,.1)}
       </style>
       <div class="p">
         <span class="d"></span><span class="t">Web Agent</span>
