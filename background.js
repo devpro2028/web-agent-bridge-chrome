@@ -30,7 +30,34 @@ function wsSend(obj) {
   return false;
 }
 
-async function connect() {
+let connecting = null;   // in-flight connect attempt (callers share it)
+let authFailed = false; // editor is up but refused the token: stop retrying until the token changes
+
+/**
+ * Is the editor listening? A plain fetch to its /ping route fails silently (the
+ * rejection is caught), whereas a refused WebSocket is always logged by Chrome as
+ * an extension error. Probing first keeps chrome://extensions free of noise.
+ */
+async function editorReachable(port) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 1500);
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/ping`, { cache: 'no-store', signal: ctl.signal });
+    return r.status === 204 || r.ok;
+  } catch (_) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** force: skip the probe (manual "Save & connect", also works with older editor versions). */
+function connect(opts = {}) {
+  if (!connecting) connecting = doConnect(opts).finally(() => { connecting = null; });
+  return connecting;
+}
+
+async function doConnect({ force = false } = {}) {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
   const c = await refreshCfg();
@@ -40,18 +67,32 @@ async function connect() {
     broadcastStatus();
     return;
   }
+  if (authFailed && !force) return;
+  const port = Number(c.port) || D.port;
+  if (!force && !(await editorReachable(port))) {
+    state = 'disconnected';
+    lastError = `Editor not reachable on port ${port}. Open VS Code / Cursor / Antigravity with Web Agent Bridge running (and updated).`;
+    broadcastStatus();
+    scheduleReconnect();
+    return;
+  }
+  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
   state = 'connecting';
   let sock;
   try {
-    sock = new WebSocket(`ws://127.0.0.1:${Number(c.port) || D.port}/bridge?token=${encodeURIComponent(c.token)}`);
+    sock = new WebSocket(`ws://127.0.0.1:${port}/bridge?token=${encodeURIComponent(c.token)}`);
   } catch (e) {
     state = 'disconnected';
     lastError = String(e.message || e);
+    broadcastStatus();
     return;
   }
   ws = sock;
+  let opened = false;
   sock.onopen = () => {
     if (ws !== sock) return;
+    opened = true;
+    authFailed = false;
     state = 'connected';
     lastError = '';
     reconnectDelay = 500;
@@ -66,21 +107,29 @@ async function connect() {
     try { msg = JSON.parse(ev.data); } catch (_) { return; }
     onEditorMessage(msg);
   };
-  sock.onerror = () => {
-    lastError = `Cannot reach the editor on port ${c.port}. Is the editor extension running, and is the token correct?`;
-  };
+  sock.onerror = () => { /* handled in onclose */ };
   sock.onclose = () => {
     if (ws !== sock) return;
     ws = null;
     state = 'disconnected';
     clearInterval(pingTimer);
+    if (!opened) {
+      // The port answered but the handshake was refused: almost always a stale token.
+      // Don't retry in a loop (each refusal is logged by Chrome); wait for a new token.
+      if (!force) authFailed = true;
+      lastError = force
+        ? `Could not connect on port ${port}. Is the editor extension running, and is the token correct?`
+        : 'The editor refused the pairing token. Copy it again ("Web Agent Bridge: Copy Pairing Token") and click Save & connect.';
+    } else {
+      lastError = 'Editor connection closed. Reconnecting…';
+    }
     for (const [id, p] of pending) {
       clearTimeout(p.timer);
       p.resolve({ ok: false, output: 'Bridge to the editor disconnected.' });
       pending.delete(id);
     }
     broadcastStatus();
-    scheduleReconnect();
+    if (!authFailed) scheduleReconnect(); // next attempts probe first, so they stay silent
   };
 }
 
@@ -122,12 +171,14 @@ function disconnect() {
 }
 
 async function waitConnected(ms = 5000) {
-  await connect();
   const until = Date.now() + ms;
   while (Date.now() < until) {
     if (state === 'connected') return true;
-    if (state === 'no-token') return false;
-    if (!ws) await connect();
+    if (state === 'no-token' || authFailed) return false;
+    if (!ws) {
+      await connect();
+      if (!ws && state !== 'connected') return false; // editor not reachable: fail fast, no retry storm
+    }
     await new Promise((r) => setTimeout(r, 150));
   }
   return state === 'connected';
@@ -287,8 +338,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await connect();
         return statusPayload();
       case 'reconnect':
-        disconnect();
-        await waitConnected(4000);
+        // Manual "Save & connect": one direct attempt even if the probe fails (older editor versions).
+        if (connecting) await connecting;
+        if (state !== 'connected') {
+          authFailed = false;
+          disconnect();
+          await connect({ force: true });
+          await waitConnected(4000);
+        }
         return statusPayload();
       case 'disconnect':
         disconnect();
@@ -325,6 +382,7 @@ chrome.tabs.onRemoved.addListener((id) => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes.port || changes.token) {
+    authFailed = false;
     disconnect();
     if (tabs.size > 0) connect();
   }
@@ -338,8 +396,7 @@ function ensureAlarm() {
 }
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'wab-keepalive' && state !== 'connected' && tabs.size > 0) {
-    lastError = '';
-    connect();
+    connect(); // probes first, so a closed editor never adds errors to chrome://extensions
   }
 });
 chrome.runtime.onInstalled.addListener(() => { ensureAlarm(); });

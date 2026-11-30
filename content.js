@@ -11,8 +11,25 @@
 
   const D = globalThis.WAB_DEFAULTS || {};
   const MARKER = '@@webagent';
-  const MARKER_RE = /(^|\n)[ \t]*@@webagent\b/;
-  const CONTENT_TOOLS = new Set(['write_file', 'write', 'create', 'create_file', 'replace', 'edit', 'edit_file', 'patch', 'replace_in_file', 'str_replace']);
+  // A header line may be decorated by the model or the renderer: bullets, quotes, inline-code
+  // backticks, even a fence glued to the marker ("```@@webagent read_file ...```").
+  const LEAD = '[ \\t>*\\-•`]*';
+  // "@@webagent", also the slips models make: "@webagent", "@@ webagent", "@@WebAgent".
+  const MARK = '@{1,2} ?webagent\\b';
+  const ANY_MARKER_RE = /@{1,2} ?webagent\b/i;
+  const MARKER_RE = new RegExp(`(^|\\n)${LEAD}${MARK}`, 'i');
+  const HEADER_RE = new RegExp(`^${LEAD}${MARK}[:\\s]+([A-Za-z_][\\w-]*)(.*?)\\s*\`*\\s*$`, 'i');
+  const GLUED_FENCE_HEADER_RE = /^\s*`{3,}\s*@{1,2} ?webagent\b/i;
+  const FENCE_LINE_RE = /^\s*(`{3,}|~{3,})[^`]*$/;
+  const BARE_FENCE_RE = /^\s*(`{3,}|~{3,})\s*$/;
+  // Keep in sync with ALIASES in vscode-extension/src/tools.js.
+  const WRITE_TOOLS = ['write_file', 'write', 'create', 'create_file', 'writefile', 'new_file', 'save', 'save_file', 'overwrite'];
+  const EDIT_TOOLS = new Set(['replace', 'edit', 'edit_file', 'patch', 'replace_in_file', 'str_replace', 'search_replace',
+    'apply_diff', 'apply_patch', 'diff', 'modify']);
+  const CONTENT_TOOLS = new Set([...WRITE_TOOLS, ...EDIT_TOOLS]);
+  // Last lines of the protocol prompt and of a results message: in generic mode (no site
+  // adapter) only text after them can be the model's reply.
+  const USER_END_SENTINELS = ['Reply "ready" and wait for my task', 'Continue with more @@webagent tool blocks'];
 
   // ---------------------------------------------------------------------------
   // Site adapters. Every selector list falls back to GENERIC, so unknown or
@@ -53,7 +70,8 @@
       input: ['textarea#chat-input', 'textarea'],
       send: ['div[role="button"].ds-button--primary', 'button[type="submit"]'],
       stop: ['div[role="button"] svg[class*="stop" i]'],
-      assistant: ['.ds-markdown']
+      assistant: ['.ds-markdown'],
+      exclude: ['.ds-think-content'] // DeepThink reasoning: drafts, never run
     },
     {
       id: 'perplexity', hosts: ['perplexity.ai'],
@@ -123,6 +141,10 @@
     busy: false,
     processed: new Set(),
     lastSig: '',
+    baseSig: '',           // page signature at the last baseline pass
+    doneSig: '',           // signature of the finished reply already handled
+    baseCount: 0,          // assistant messages seen at the last baseline
+    lastTypedAt: 0,        // last trusted keystroke/paste in an editable field
     stableSince: 0,
     autoTurns: 0,
     sentNorm: [],          // normalized text we inserted (ignore tool blocks echoed from it)
@@ -170,18 +192,29 @@
   // ---------------------------------------------------------------------------
   // Page reading
   // ---------------------------------------------------------------------------
+  function excluded(el) {
+    const ex = SITE.exclude || [];
+    for (const s of ex) {
+      try { if (el.closest(s)) return true; } catch (_) { /* bad selector */ }
+    }
+    return false;
+  }
+
   function assistantMessages() {
     const list = SITE.assistant || [];
     if (!list.length) return null;
     for (const s of list) {
       let els;
       try { els = [...document.querySelectorAll(s)]; } catch (_) { continue; }
+      if (SITE.exclude) els = els.filter((e) => !excluded(e));
       if (els.length) {
         els = els.filter((e) => !els.some((o) => o !== e && o.contains(e))); // outermost only
         return sortDoc(els);
       }
     }
-    return [];
+    // Nothing matched: the site changed its markup (or no reply yet). Fall back to
+    // reading the whole page instead of silently seeing nothing.
+    return null;
   }
 
   function isGenerating() {
@@ -189,44 +222,87 @@
     return queryAll(sel('stop')).some(visible);
   }
 
+  // Line-number gutters some code viewers render as text inside the block.
+  const GUTTER = '.linenumber, .line-number, .react-syntax-highlighter-line-number, .line-numbers-rows, .hljs-ln-numbers, .hljs-ln-n';
+
   function blockText(pre) {
-    const code = pre.querySelector('code') || pre.querySelector('.cm-content') || pre;
-    let t = code.innerText;
-    if (!t || !t.trim()) t = code.textContent || '';
-    return t.replace(/\u00a0/g, ' ');
+    const code = pre.tagName === 'CODE' ? pre : (pre.querySelector('code') || pre.querySelector('.cm-content') || pre);
+    let t;
+    if (code.querySelector(GUTTER)) {
+      const clone = code.cloneNode(true);
+      clone.querySelectorAll(GUTTER).forEach((n) => n.remove());
+      t = clone.textContent || '';
+    } else if (code.tagName === 'CODE' && !code.closest('pre')) {
+      t = code.textContent || ''; // no <pre>: innerText may fold newlines into spaces
+    } else {
+      t = code.innerText;
+      if (!t || !t.trim()) t = code.textContent || '';
+    }
+    return t.replace(/\u00a0/g, ' ').replace(/[\u200b\u200c\u200d\u2060\ufeff]/g, '');
   }
 
   function parseHeader(line) {
-    const m = line.trim().match(/^@@webagent[:\s]+([A-Za-z_][\w-]*)\s*(.*)$/);
+    const clean = String(line).replace(/[\u201c\u201d\u201e\u2033]/g, '"').replace(/[\u2018\u2019]/g, "'");
+    const m = clean.match(HEADER_RE);
     if (!m) return null;
-    const tool = m[1].toLowerCase().replace(/-/g, '_');
+    // readFile / read-file / READ_FILE → read_file
+    const tool = m[1].replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase().replace(/-/g, '_');
+    const rest = m[2];
+    // Documentation lines ("@@webagent read_file path=... -> read a file") are never calls.
+    if (/\s(->|→)\s/.test(rest.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, ''))) return null;
     const args = {};
-    const re = /([A-Za-z_][\w-]*)=("((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+))/g;
+    const pos = [];
+    // key="v" | key='v' | key=`v` | key=v | key: "v"  — or a bare (optionally quoted) positional value.
+    const re = /([A-Za-z_][\w-]*)\s*(?:=|:(?=[\s"'`]))\s*("((?:[^"\\]|\\.)*)"|'([^']*)'|`([^`]*)`|(\S+))|"((?:[^"\\]|\\.)*)"|'([^']*)'|`([^`]*)`|(\S+)/g;
     let a;
-    while ((a = re.exec(m[2]))) {
-      let v = a[3] !== undefined ? a[3].replace(/\\(["\\])/g, '$1') : a[4] !== undefined ? a[4] : a[5];
-      args[a[1]] = v;
+    while ((a = re.exec(rest))) {
+      if (a[1] !== undefined) {
+        args[a[1]] = a[3] !== undefined ? a[3].replace(/\\(["\\])/g, '$1')
+          : a[4] !== undefined ? a[4]
+            : a[5] !== undefined ? a[5] : a[6];
+      } else {
+        const v = a[7] !== undefined ? a[7].replace(/\\(["\\])/g, '$1') : a[8] !== undefined ? a[8] : a[9] !== undefined ? a[9] : a[10];
+        if (v && v !== ':') pos.push(v);
+      }
     }
+    if (pos.length) args._ = pos; // the editor maps positional values (read_file src/app.ts)
     return { tool, args };
   }
 
-  /** Split one block's text into tool calls. */
+  const isContentTool = (h) => CONTENT_TOOLS.has(h.tool) &&
+    !(EDIT_TOOLS.has(h.tool) && (h.args.find !== undefined || h.args.search !== undefined || h.args.old !== undefined));
+
+  /** Remove fences the model nested inside the block, or a stray closing fence it left behind. */
+  function cleanContent(lines) {
+    const out = lines.slice();
+    while (out.length && !out[out.length - 1].trim()) out.pop();
+    while (out.length && !out[0].trim()) out.shift();
+    if (out.length >= 2 && FENCE_LINE_RE.test(out[0]) && BARE_FENCE_RE.test(out[out.length - 1])) {
+      return out.slice(1, -1);
+    }
+    const fences = out.filter((l) => FENCE_LINE_RE.test(l)).length;
+    if (out.length && fences % 2 === 1 && BARE_FENCE_RE.test(out[out.length - 1])) out.pop();
+    return out;
+  }
+
+  /** Split the text of one code block into tool calls. */
   function parseCalls(text) {
     const m = MARKER_RE.exec(text);
     if (!m) return [];
-    const body = text.slice(m.index + m[1].length).replace(/^[ \t]+/, '');
-    const lines = body.split('\n');
+    const lines = text.slice(m.index + m[1].length).split('\n');
     const calls = [];
     let i = 0;
     while (i < lines.length) {
       const head = parseHeader(lines[i]);
       if (!head) { i++; continue; }
-      if (CONTENT_TOOLS.has(head.tool)) {
-        let content = lines.slice(i + 1);
-        const endIdx = content.findIndex((l) => l.trim() === '@@end');
-        if (endIdx >= 0) content = content.slice(0, endIdx);
-        calls.push({ ...head, content: content.join('\n'), raw: lines.slice(i).join('\n') });
-        break; // rest of the block belongs to this call
+      if (isContentTool(head)) {
+        let j = i + 1;
+        // The content runs to "@@end" or the end of the block. A header glued to a fence
+        // ("```@@webagent ...") can only come from a mangled reply, so it starts a new call.
+        while (j < lines.length && lines[j].trim() !== '@@end' && !GLUED_FENCE_HEADER_RE.test(lines[j])) j++;
+        calls.push({ ...head, content: cleanContent(lines.slice(i + 1, j)).join('\n'), raw: lines.slice(i, j).join('\n') });
+        i = lines[j] !== undefined && lines[j].trim() === '@@end' ? j + 1 : j;
+        continue;
       }
       calls.push({ ...head, content: '', raw: lines[i] });
       i++;
@@ -234,43 +310,130 @@
     return calls;
   }
 
-  /** All tool calls on the page with stable keys. Only the last reply is eligible for running. */
-  function collectCalls() {
-    const msgs = assistantMessages();
-    const scopes = msgs === null ? [document.querySelector('main') || document.body] : msgs;
-    const last = msgs === null ? scopes[0] : msgs[msgs.length - 1];
-    const seen = new Map();
+  // ---------------------------------------------------------------------------
+  // Reply → ordered segments of prose and code blocks. Reading the rendered DOM
+  // in order lets us pair a header the model wrote as prose / inline code with
+  // the code block that follows it, and spot content the markdown renderer ate.
+  // ---------------------------------------------------------------------------
+  const SKIP_TAGS = new Set(['BUTTON', 'SVG', 'STYLE', 'SCRIPT', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'TEMPLATE', 'IMG', 'VIDEO', 'CANVAS']);
+  const BLOCK_TAGS = new Set(['P', 'DIV', 'LI', 'UL', 'OL', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'TABLE', 'THEAD', 'TBODY',
+    'TR', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'FIGURE', 'DETAILS', 'SUMMARY', 'HR', 'DL', 'DT', 'DD']);
+
+  function segmentsOf(root) {
+    const segs = [];
+    let buf = '';
+    const flush = () => { if (buf.trim()) segs.push({ kind: 'text', text: buf }); buf = ''; };
+    const walk = (node) => {
+      if (node.nodeType === 3) { buf += node.nodeValue; return; }
+      if (node.nodeType !== 1) return;
+      const tag = node.tagName.toUpperCase();
+      if (SKIP_TAGS.has(tag) || (panel.host && node === panel.host)) return;
+      if (SITE.exclude && excluded(node)) return;
+      // Code blocks: <pre>, plus viewers that render multi-line code without one.
+      if (tag === 'PRE' || ((tag === 'CODE' || node.classList.contains('cm-content')) && node.textContent.includes('\n'))) {
+        flush();
+        segs.push({ kind: 'code', text: blockText(node) });
+        return;
+      }
+      if (node.classList.contains('katex')) {
+        const tex = node.querySelector('annotation');
+        const d = node.parentElement && node.parentElement.classList.contains('katex-display') ? '$$' : '$';
+        buf += tex ? d + tex.textContent + d : node.textContent;
+        return;
+      }
+      if (tag === 'BR') { buf += '\n'; return; }
+      const block = BLOCK_TAGS.has(tag);
+      if (block) buf += '\n';
+      for (const ch of node.childNodes) walk(ch);
+      if (block) buf += '\n';
+    };
+    walk(root);
+    flush();
+    return segs;
+  }
+
+  function malformed(head) {
+    const body = EDIT_TOOLS.has(head.tool)
+      ? '<<<<<<< SEARCH\nexact lines copied from the file\n=======\nthe new lines\n>>>>>>> REPLACE'
+      : 'the complete file content';
+    return 'NOT RUN: the content of this call was written as normal chat text, not inside a code block, ' +
+      'so the chat\'s markdown renderer corrupted it (line breaks, indentation, $ * # > = characters). ' +
+      'Nothing was changed. Re-send the WHOLE call as ONE fenced code block: the opening ``` alone on its own line, ' +
+      'then the @@webagent line, then the content, then the closing ``` alone on its own line. ' +
+      'Never write the call as inline `code` and never glue ``` to @@webagent. Example:\n\n' +
+      '```\n@@webagent ' + describe(head) + '\n' + body + '\n```';
+  }
+
+  /** Turn ordered segments into tool calls (content-less calls may live in prose). */
+  function parseSegments(segs) {
     const calls = [];
-    for (const scope of scopes) {
-      if (!scope) continue;
-      const pres = scope.querySelectorAll('pre');
-      let found = false;
-      pres.forEach((pre) => {
-        const text = blockText(pre);
-        if (!text.includes(MARKER)) return;
-        parseCalls(text).forEach((c) => {
-          found = true;
-          const h = hash(c.tool + '\u0000' + JSON.stringify(c.args) + '\u0000' + c.content);
-          const n = (seen.get(h) || 0) + 1;
-          seen.set(h, n);
-          calls.push({ ...c, key: `${h}#${n}`, inLast: scope === last });
-        });
-      });
-      // Plain-text fallback (agent forgot the code fence): content-less tools only.
-      if (!found && scope === last) {
-        const txt = (scope.innerText || '').split('\n');
-        txt.forEach((line) => {
-          if (!line.trim().startsWith(MARKER)) return;
-          const head = parseHeader(line);
-          if (!head || CONTENT_TOOLS.has(head.tool)) return;
-          const h = hash('p' + line.trim());
-          const n = (seen.get(h) || 0) + 1;
-          seen.set(h, n);
-          calls.push({ ...head, content: '', raw: line, key: `${h}#${n}`, inLast: true });
-        });
+    let pending = null; // content tool whose header was in prose; waits for its code block
+    const fail = () => {
+      if (pending) calls.push({ ...pending, content: '', error: malformed(pending) });
+      pending = null;
+    };
+    for (const seg of segs) {
+      if (seg.kind === 'code') {
+        if (MARKER_RE.test(seg.text)) {
+          if (pending && pending.prose) fail();
+          pending = null; // a bare mention in prose; the block carries its own header
+          calls.push(...parseCalls(seg.text));
+        } else if (pending && pending.prose) {
+          fail();
+        } else if (pending) {
+          calls.push({ ...pending, content: cleanContent(seg.text.split('\n')).join('\n'), raw: pending.raw + '\n' + seg.text });
+          pending = null;
+        }
+        continue;
+      }
+      for (const line of seg.text.split('\n')) {
+        const t = line.trim();
+        if (!t) continue;
+        const head = MARKER_RE.test(t) ? parseHeader(t) : null;
+        if (!head) {
+          if (pending && /^(<{5,}|={5,}|>{5,})/.test(t)) pending.prose = true;
+          else if (pending) pending.proseLines = (pending.proseLines || 0) + 1;
+          if (pending && pending.proseLines > 3) pending.prose = true;
+          continue;
+        }
+        fail();
+        if (isContentTool(head)) pending = { ...head, raw: t };
+        else calls.push({ ...head, content: '', raw: t });
       }
     }
+    fail();
     return calls;
+  }
+
+  /** Drop everything up to the last protocol prompt / results message (they are user turns). */
+  function afterUserTurns(segs) {
+    let at = -1;
+    let line = -1;
+    segs.forEach((seg, i) => {
+      if (seg.kind !== 'text') return;
+      seg.text.split('\n').forEach((l, j) => {
+        if (USER_END_SENTINELS.some((x) => l.includes(x))) { at = i; line = j; }
+      });
+    });
+    if (at < 0) return segs;
+    const head = segs[at].text.split('\n').slice(line + 1).join('\n');
+    return [...(head.trim() ? [{ kind: 'text', text: head }] : []), ...segs.slice(at + 1)];
+  }
+
+  /** Tool calls in the latest reply, with keys that stay stable while the reply is unchanged. */
+  function collectCalls() {
+    const msgs = assistantMessages();
+    const scope = msgs === null ? (document.querySelector('main') || document.body) : msgs[msgs.length - 1];
+    if (!scope || !ANY_MARKER_RE.test(scope.textContent || '')) return [];
+    const tag = msgs === null ? 'g' : String(msgs.length);
+    const seen = new Map();
+    const segs = segmentsOf(scope);
+    return parseSegments(msgs === null ? afterUserTurns(segs) : segs).map((c) => {
+      const h = hash(c.tool + '\u0000' + JSON.stringify(c.args) + '\u0000' + c.content + (c.error ? '\u0000err' : ''));
+      const n = (seen.get(h) || 0) + 1;
+      seen.set(h, n);
+      return { ...c, key: `${tag}:${h}#${n}` };
+    });
   }
 
   function signature() {
@@ -280,7 +443,15 @@
       return `g:${root.textContent.length}:${root.querySelectorAll('pre').length}`;
     }
     const last = msgs[msgs.length - 1];
-    return `${msgs.length}:${last ? last.textContent.length : 0}`;
+    return `${msgs.length}:${last ? last.textContent.length : 0}:${last ? last.querySelectorAll('pre').length : 0}`;
+  }
+
+  function markProcessed(calls) {
+    calls.forEach((c) => st.processed.add(c.key));
+    if (st.processed.size > 2000) {
+      const keep = [...st.processed].slice(-1000);
+      st.processed = new Set(keep);
+    }
   }
 
   function isEcho(c) {
@@ -420,6 +591,7 @@
       for (let i = 0; i < calls.length; i++) {
         if (st.aborted) break;
         const c = calls[i];
+        if (c.error) { results.push({ c, r: { ok: false, output: c.error } }); continue; }
         setStatus(`Running ${i + 1}/${calls.length}: ${c.tool}${c.args.path ? ' ' + c.args.path : ''}`);
         let r;
         try {
@@ -429,7 +601,7 @@
           r = { ok: false, output: 'Extension was reloaded — refresh this page.' };
         }
         results.push({ c, r });
-        if (cfg.betweenToolsMs) await sleep(cfg.betweenToolsMs);
+        if (cfg.betweenToolsMs && i < calls.length - 1) await sleep(cfg.betweenToolsMs);
       }
       if (st.aborted) { setStatus('Stopped'); return; }
       const text = formatResults(results);
@@ -466,6 +638,8 @@
   function tick() {
     if (location.href !== st.url) {
       st.url = location.href;
+      st.baseSig = '';
+      st.doneSig = '';
       st.armed = false;
       st.autoTurns = 0;
       st.pending = [];
@@ -478,32 +652,50 @@
       st.stableSince = 0;
     }
 
-    let calls;
-    try { calls = collectCalls(); } catch (_) { return; }
+    let sig;
+    try { sig = signature(); } catch (_) { return; }
 
     if (!st.armed) {
       // Baseline: everything already on the page (old chats, reloads) is never run.
-      calls.forEach((c) => st.processed.add(c.key));
-      renderPanel();
+      // Parsing is only redone when the page changed.
+      if (sig !== st.baseSig) {
+        // Backup trigger for sites whose send/stop buttons we don't recognise: the user typed
+        // in the chat recently and a new reply appeared → watch it instead of baselining it.
+        const count = sig.startsWith('g:') ? -1 : Number(sig.split(':')[0]);
+        const newReply = st.baseSig !== '' && (count < 0 || count > st.baseCount);
+        if (newReply && Date.now() - st.lastTypedAt < 10 * 60 * 1000) {
+          st.lastTypedAt = 0;
+          userSent();
+          return;
+        }
+        st.baseSig = sig;
+        st.baseCount = Math.max(0, count);
+        try { markProcessed(collectCalls()); } catch (_) { /* page mid-render */ }
+        renderPanel();
+      }
       return;
     }
 
-    const sig = signature();
     if (sig !== st.lastSig) {
       st.lastSig = sig;
+      st.doneSig = '';
       st.stableSince = Date.now();
       if (generating || st.status.startsWith('Waiting')) setStatus('Waiting for reply to finish');
       return;
     }
     if (generating || !st.stableSince || Date.now() - st.stableSince < cfg.responseGapMs) return;
+    if (st.doneSig === sig) return; // this finished reply was already handled
+    st.doneSig = sig;
 
-    const fresh = calls.filter((c) => !st.processed.has(c.key) && c.inLast && !isEcho(c));
-    calls.forEach((c) => { if (!c.inLast || isEcho(c)) st.processed.add(c.key); });
+    let calls;
+    try { calls = collectCalls(); } catch (_) { st.doneSig = ''; return; }
+    const fresh = calls.filter((c) => !st.processed.has(c.key) && !isEcho(c));
+    markProcessed(calls);
+    st.baseSig = sig;
     if (!fresh.length) {
       if (st.status.startsWith('Waiting')) setStatus('Idle');
       return;
     }
-    fresh.forEach((c) => st.processed.add(c.key));
 
     if (cfg.autoRun) {
       runCalls(fresh);
@@ -520,11 +712,14 @@
     st.autoTurns = 0;
     st.lastSig = '';
   }
+  const isEditable = (t) => t && (t.isContentEditable || t.tagName === 'TEXTAREA' || t.tagName === 'INPUT');
   document.addEventListener('keydown', (e) => {
-    if (!e.isTrusted || e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
-    const t = e.target;
-    if (t && (t.isContentEditable || t.tagName === 'TEXTAREA' || t.tagName === 'INPUT')) userSent();
+    if (!e.isTrusted || !isEditable(e.target)) return;
+    st.lastTypedAt = Date.now();
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+    userSent();
   }, true);
+  document.addEventListener('paste', (e) => { if (e.isTrusted && isEditable(e.target)) st.lastTypedAt = Date.now(); }, true);
   document.addEventListener('click', (e) => {
     if (!e.isTrusted) return;
     const b = e.target && e.target.closest && e.target.closest('button,[role="button"]');
@@ -624,7 +819,7 @@
     e.dot.className = 'd ' + (st.connected ? 'on' : 'off');
     const label = !cfg.enabled ? 'Paused' : st.connected ? (st.status || `Connected${st.workspace ? ' · ' + st.workspace : ''}`) : 'Editor not connected';
     e.text.textContent = label;
-    e.text.title = label;
+    e.text.title = !st.connected && st.lastError ? st.lastError : label;
     e.run.textContent = `Run ${st.pending.length}`;
     e.run.classList.toggle('hide', !st.pending.length || st.busy);
     e.stop.classList.toggle('hide', !st.busy && !(st.armed && cfg.autoRun && st.status.startsWith('Waiting')));
@@ -643,6 +838,7 @@
     if (!s) return;
     st.connected = s.state === 'connected';
     if (s.workspace) st.workspace = s.workspace;
+    st.lastError = s.lastError || '';
     renderPanel();
   }
 

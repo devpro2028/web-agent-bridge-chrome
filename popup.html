@@ -60,19 +60,29 @@
     <label class="check"><input type="checkbox" id="focusChatTab"> Focus chat tab when editor sends</label>
   </section>
 
-  <section>
-    <h2>Response gap &amp; timing</h2>
-    <div class="row"><label for="responseGapMs" title="Reply must stay unchanged (and not streaming) this long before it is treated as finished">Response gap (ms)</label><input id="responseGapMs" type="number" min="200" step="100"></div>
-    <div class="row"><label for="minSendDelayMs" title="Random wait before results are sent back — lower bound">Send delay min (ms)</label><input id="minSendDelayMs" type="number" min="0" step="100"></div>
-    <div class="row"><label for="maxSendDelayMs" title="Random wait before results are sent back — upper bound">Send delay max (ms)</label><input id="maxSendDelayMs" type="number" min="0" step="100"></div>
-    <div class="row"><label for="betweenToolsMs" title="Pause between consecutive tool calls">Between tools (ms)</label><input id="betweenToolsMs" type="number" min="0" step="50"></div>
-    <div class="row"><label for="pollMs" title="How often the page is checked">Poll interval (ms)</label><input id="pollMs" type="number" min="150" step="50"></div>
-    <div class="row"><label for="maxAutoTurns" title="Stop auto-replying after this many automatic turns in a row">Max auto turns</label><input id="maxAutoTurns" type="number" min="1" step="1"></div>
-    <div class="row"><label for="toolTimeoutMs" title="How long to wait for the editor (covers manual Apply/Reject)">Tool timeout (ms)</label><input id="toolTimeoutMs" type="number" min="5000" step="1000"></div>
-    <div class="buttons">
-      <button id="presetFast">Fast</button>
-      <button id="presetNormal">Normal</button>
-      <button id="presetSlow">Slow</button>
+  <section class="timing">
+    <button id="timingToggle" class="toggle" type="button" aria-expanded="false" aria-controls="timingDetails">
+      <span class="toggle-label">Response gap &amp; timing</span>
+      <span id="timingBadge" class="badge" title="Active timing preset">Normal</span>
+      <span class="chevron" aria-hidden="true"></span>
+    </button>
+    <div id="timingDetails" class="timing-details" hidden>
+      <div class="segmented" role="radiogroup" aria-label="Timing preset">
+        <button id="presetFast" class="seg" type="button" role="radio" aria-checked="false">Fast</button>
+        <button id="presetNormal" class="seg" type="button" role="radio" aria-checked="false">Normal</button>
+        <button id="presetSlow" class="seg" type="button" role="radio" aria-checked="false">Slow</button>
+        <button id="presetCustom" class="seg" type="button" role="radio" aria-checked="false">Custom</button>
+      </div>
+      <div id="customFields" class="custom-fields" hidden>
+        <div class="row"><label for="responseGapMs" title="Reply must stay unchanged (and not streaming) this long before it is treated as finished">Response gap (ms)</label><input id="responseGapMs" type="number" min="200" step="100"></div>
+        <div class="row"><label for="minSendDelayMs" title="Random wait before results are sent back — lower bound">Send delay min (ms)</label><input id="minSendDelayMs" type="number" min="0" step="100"></div>
+        <div class="row"><label for="maxSendDelayMs" title="Random wait before results are sent back — upper bound">Send delay max (ms)</label><input id="maxSendDelayMs" type="number" min="0" step="100"></div>
+        <div class="row"><label for="betweenToolsMs" title="Pause between consecutive tool calls">Between tools (ms)</label><input id="betweenToolsMs" type="number" min="0" step="50"></div>
+        <div class="row"><label for="pollMs" title="How often the page is checked">Poll interval (ms)</label><input id="pollMs" type="number" min="150" step="50"></div>
+        <div class="row"><label for="maxAutoTurns" title="Stop auto-replying after this many automatic turns in a row">Max auto turns</label><input id="maxAutoTurns" type="number" min="1" step="1"></div>
+        <div class="row"><label for="toolTimeoutMs" title="How long to wait for the editor (covers manual Apply/Reject)">Tool timeout (ms)</label><input id="toolTimeoutMs" type="number" min="5000" step="1000"></div>
+      </div>
+      <p id="presetHint" class="hint"></p>
     </div>
   </section>
 

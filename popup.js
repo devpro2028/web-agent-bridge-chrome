@@ -8,6 +8,9 @@ const PRESETS = {
   presetSlow: { responseGapMs: 4000, minSendDelayMs: 2000, maxSendDelayMs: 5000, betweenToolsMs: 400, pollMs: 700 }
 };
 
+const CUSTOM = 'presetCustom';
+const MODES = [...Object.keys(PRESETS), CUSTOM];
+
 let tab = null;
 
 function say(text) {
@@ -52,6 +55,9 @@ async function load() {
   $('token').value = c.token;
   NUMBERS.forEach((k) => { $(k).value = c[k]; });
   CHECKS.forEach((k) => { $(k).checked = !!c[k]; });
+  const { timingPreset } = await chrome.storage.local.get('timingPreset');
+  // A saved preset only counts if the stored values still match it.
+  renderMode(timingPreset === CUSTOM ? CUSTOM : (currentPreset() || CUSTOM));
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   showStatus(await chrome.runtime.sendMessage({ type: 'get_status' }));
 }
@@ -63,10 +69,12 @@ function num(id, min) {
 
 async function saveTiming() {
   const patch = {};
-  NUMBERS.forEach((k) => { patch[k] = num(k, k === 'maxAutoTurns' ? 1 : 0); });
+  NUMBERS.forEach((k) => { patch[k] = num(k, Number($(k).min) || 0); }); // honour each input's min
   if (patch.maxSendDelayMs < patch.minSendDelayMs) patch.maxSendDelayMs = patch.minSendDelayMs;
-  await chrome.storage.local.set(patch);
-  say('Saved.');
+  NUMBERS.forEach((k) => { $(k).value = patch[k]; }); // show what was actually saved
+  renderMode(CUSTOM);
+  await chrome.storage.local.set({ ...patch, timingPreset: CUSTOM });
+  say('Custom timing saved.');
 }
 
 $('connect').onclick = async () => {
@@ -90,11 +98,59 @@ CHECKS.forEach((k) => $(k).addEventListener('change', () => chrome.storage.local
 
 Object.entries(PRESETS).forEach(([id, values]) => {
   $(id).onclick = async () => {
-    await chrome.storage.local.set(values);
     Object.entries(values).forEach(([k, v]) => { $(k).value = v; });
-    say(`${id.replace('preset', '')} timing applied.`);
+    renderMode(id);
+    await chrome.storage.local.set({ ...values, timingPreset: id });
+    say(`${presetName(id)} timing applied.`);
   };
 });
+
+// Custom keeps the current values and opens every field for editing.
+$(CUSTOM).onclick = async () => {
+  renderMode(CUSTOM);
+  await chrome.storage.local.set({ timingPreset: CUSTOM });
+  $('responseGapMs').focus();
+  say('Custom timing: edit any value below.');
+};
+
+// ---- Collapsible timing section + active preset ----
+const OPEN_KEY = 'wab.timingOpen';
+
+function presetName(id) {
+  return (id || CUSTOM).replace('preset', '');
+}
+
+/** The preset whose values all match the inputs, or null for hand-edited ("Custom") values. */
+function currentPreset() {
+  return Object.keys(PRESETS).find((id) =>
+    Object.entries(PRESETS[id]).every(([k, v]) => Number($(k).value) === v)) || null;
+}
+
+/** Highlight the selected mode; the individual fields are only shown in Custom. */
+function renderMode(mode) {
+  MODES.forEach((id) => {
+    $(id).classList.toggle('active', id === mode);
+    $(id).setAttribute('aria-checked', String(id === mode));
+  });
+  const custom = mode === CUSTOM;
+  $('customFields').hidden = !custom;
+  const badge = $('timingBadge');
+  badge.textContent = presetName(mode);
+  badge.classList.toggle('custom', custom);
+  const p = PRESETS[mode];
+  $('presetHint').innerHTML = custom
+    ? 'Set each value yourself. Changes save when you leave a field.'
+    : `Response gap <b>${p.responseGapMs} ms</b>, send delay ${p.minSendDelayMs}–${p.maxSendDelayMs} ms, poll ${p.pollMs} ms. Pick <b>Custom</b> to change values.`;
+}
+
+function setTimingOpen(open) {
+  $('timingToggle').setAttribute('aria-expanded', String(open));
+  $('timingDetails').hidden = !open;
+  try { localStorage.setItem(OPEN_KEY, open ? '1' : '0'); } catch (_) { /* storage blocked */ }
+}
+
+$('timingToggle').onclick = () => setTimingOpen($('timingDetails').hidden);
+try { if (localStorage.getItem(OPEN_KEY) === '1') setTimingOpen(true); } catch (_) { /* storage blocked */ }
 
 async function contentAlive() {
   if (!tab || tab.id == null) return false;

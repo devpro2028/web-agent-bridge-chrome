@@ -269,6 +269,109 @@ button:focus-visible {
   outline-offset: 2px;
 }
 
+/* Collapsible "Response gap & timing" */
+button.toggle {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+button.toggle:hover,
+button.toggle[aria-expanded="true"] {
+  color: var(--fg);
+}
+
+button.toggle[aria-expanded="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--input-focus);
+}
+
+button.toggle:active {
+  transform: none;
+}
+
+.toggle-label {
+  flex: 1;
+  text-align: left;
+}
+
+.badge {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+}
+
+.badge.custom {
+  background: var(--warn);
+  color: #202124;
+}
+
+.chevron {
+  width: 7px;
+  height: 7px;
+  margin: 0 2px 3px 4px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 0.2s ease, margin 0.2s ease;
+}
+
+button.toggle[aria-expanded="true"] .chevron {
+  margin: 3px 2px 0 4px;
+  transform: rotate(-135deg);
+}
+
+.timing-details {
+  margin-top: 14px;
+  animation: reveal 0.16s ease;
+}
+
+@keyframes reveal {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Preset picker: one segmented control, the active preset is filled */
+.segmented {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--input);
+}
+
+button.seg {
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+
+button.seg:hover {
+  background: var(--input-hover);
+  color: var(--fg);
+}
+
+button.seg.active,
+button.seg.active:hover {
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+
 .muted {
   color: var(--muted);
   font-size: 12px;
@@ -315,4 +418,13 @@ footer {
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--muted);
+}
+
+.custom-fields {
+  animation: reveal 0.16s ease;
+}
+
+.custom-fields + .hint,
+.segmented + .custom-fields[hidden] + .hint {
+  margin-top: 4px;
 }
